@@ -33,6 +33,9 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
 
+      - name: Test employer-specific job collection
+        run: python -m unittest discover -s tests
+
       - name: Collect vacancies
         run: python collect_jobs.py
 

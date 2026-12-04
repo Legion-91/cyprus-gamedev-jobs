@@ -355,8 +355,105 @@ def detail_fallback(source: Source, url: str, html: str, anchor: str) -> dict[st
     )
 
 
+def is_employer_job_detail(company: str, url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").removeprefix("www.")
+    host_path = {
+        "AB Games": ("ab-games.com", r"/en/jobs/[^/]+/?"),
+        "Outfit7": ("outfit7.com", r"/jobs/[^/]+/?"),
+    }.get(company)
+    return bool(host_path and host == host_path[0] and re.fullmatch(host_path[1], parsed.path))
+
+
+def outfit7_job_location(soup: BeautifulSoup) -> str:
+    for heading in soup.find_all("h3"):
+        if clean(heading.get_text(" ", strip=True)).casefold() != "locations":
+            continue
+        locations = [
+            clean(node.get_text(" ", strip=True))
+            for node in heading.parent.find_all("div", recursive=False)
+        ]
+        if any(locations):
+            return " | ".join(dict.fromkeys(value for value in locations if value))
+    return ""
+
+
+def ab_games_job_location(soup: BeautifulSoup) -> str:
+    normalize = {
+        "Київ": "Kyiv",
+        "Лімассол": "Limassol",
+        "Лімасол": "Limassol",
+        "Рівне": "Rivne",
+    }
+    cities = [
+        clean(node.get_text(" ", strip=True))
+        for node in soup.select(".vacancy-header__cities .vacancy-header__city")
+    ]
+    return " | ".join(dict.fromkeys(normalize.get(city, city) for city in cities if city))
+
+
+def scrape_employer_jobs(
+    session: requests.Session, source: Source, response: requests.Response
+) -> list[dict[str, str]]:
+    # These sites publish jobs and non-job pages on the same host. Follow only
+    # their vacancy detail routes, and re-check the final URL after redirects.
+    soup = BeautifulSoup(response.text, "html.parser")
+    links = dict.fromkeys(
+        canonical_url(urljoin(response.url, tag["href"]))
+        for tag in soup.find_all("a", href=True)
+    )
+    result = {}
+    detail_urls = [url for url in links if is_employer_job_detail(source.company, url)]
+    for url in detail_urls[:100]:
+        try:
+            detail = get(session, url)
+        except requests.HTTPError as error:
+            if error.response is not None and error.response.status_code in {404, 410}:
+                continue
+            raise
+        detail_url = canonical_url(detail.url)
+        if not is_employer_job_detail(source.company, detail_url):
+            continue
+        page = BeautifulSoup(detail.text, "html.parser")
+        heading = page.find("h1")
+        if source.company == "AB Games":
+            heading = page.select_one("h1.vacancy-header__position")
+            if not heading or not page.select_one('form.cv-form[data-location="vacancy-page"]'):
+                continue
+        parsed = rows_from_jsonld(source, detail_url, detail.text)
+        if parsed:
+            parsed = [row for row in parsed if is_employer_job_detail(source.company, row["url"])]
+        if not parsed:
+            if not heading:
+                continue
+            row = job_row(
+                source,
+                title=heading.get_text(" ", strip=True),
+                url=detail_url,
+                description=page.get_text(" ", strip=True)[:12000],
+            )
+            parsed = [row] if row else []
+        if source.company == "Outfit7":
+            location = outfit7_job_location(page)
+            for row in parsed:
+                row["location"] = location or row["location"]
+        else:
+            location = ab_games_job_location(page)
+            for row in parsed:
+                row["location"] = location or row["location"]
+        for row in parsed:
+            result[row["job_id"]] = row
+
+    if detail_urls and not result:
+        raise ValueError(f"{source.company}: no linked job details could be verified")
+    return list(result.values())
+
+
 def scrape_html(session: requests.Session, source: Source) -> list[dict[str, str]]:
     response = get(session, source.source_url)
+    if source.company in {"AB Games", "Outfit7"}:
+        return scrape_employer_jobs(session, source, response)
+
     page_url = canonical_url(response.url)
     result: dict[str, dict[str, str]] = {}
 
